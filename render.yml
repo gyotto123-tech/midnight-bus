@@ -1,0 +1,136 @@
+name: Render Midnight Bus
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - {id: c00, s: 0, e: 97}
+          - {id: c01, s: 98, e: 195}
+          - {id: c02, s: 196, e: 293}
+          - {id: c03, s: 294, e: 391}
+          - {id: c04, s: 392, e: 489}
+          - {id: c05, s: 490, e: 587}
+          - {id: c06, s: 588, e: 685}
+          - {id: c07, s: 686, e: 783}
+          - {id: c08, s: 784, e: 881}
+          - {id: c09, s: 882, e: 979}
+          - {id: c10, s: 980, e: 1077}
+          - {id: c11, s: 1078, e: 1175}
+          - {id: c12, s: 1176, e: 1273}
+          - {id: c13, s: 1274, e: 1371}
+          - {id: c14, s: 1372, e: 1469}
+          - {id: c15, s: 1470, e: 1567}
+          - {id: c16, s: 1568, e: 1665}
+          - {id: c17, s: 1666, e: 1763}
+          - {id: c18, s: 1764, e: 1861}
+          - {id: c19, s: 1862, e: 1959}
+          - {id: c20, s: 1960, e: 2057}
+          - {id: c21, s: 2058, e: 2155}
+          - {id: c22, s: 2156, e: 2253}
+          - {id: c23, s: 2254, e: 2351}
+          - {id: c24, s: 2352, e: 2449}
+          - {id: c25, s: 2450, e: 2547}
+          - {id: c26, s: 2548, e: 2645}
+          - {id: c27, s: 2646, e: 2743}
+          - {id: c28, s: 2744, e: 2841}
+          - {id: c29, s: 2842, e: 2939}
+          - {id: c30, s: 2940, e: 3037}
+          - {id: c31, s: 3038, e: 3113}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Unpack project
+        run: |
+          unzip -q render-bundle.zip -d work
+          ls work
+      - name: System libraries for the browser
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y libnss3 libdbus-1-3 libatk1.0-0t64 libasound2t64 libxrandr2 libxkbcommon-dev libxfixes3 libxcomposite1 libxdamage1 libgbm-dev libatk-bridge2.0-0t64 libcups2t64 || true
+      - name: Install packages
+        working-directory: work
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund
+          npx remotion browser ensure
+      - name: Render frames ${{ matrix.s }} to ${{ matrix.e }}
+        working-directory: work
+        run: |
+          mkdir -p out
+          for i in 1 2 3; do
+            npx remotion render src/index.ts Final out/chunk_${{ matrix.id }}.mp4 \
+              --props=projects/mb2/final_nocaptions.json \
+              --frames=${{ matrix.s }}-${{ matrix.e }} --muted \
+              --codec=h264 --crf=16 --pixel-format=yuv420p \
+              --gl=swangle --concurrency=2 --timeout=180000 && break
+            echo "attempt $i failed, retrying"
+          done
+          test -s out/chunk_${{ matrix.id }}.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.id }}
+          path: work/out/chunk_${{ matrix.id }}.mp4
+          retention-days: 3
+  assemble:
+    needs: render
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack project (for the audio)
+        run: unzip -q render-bundle.zip -d work
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+      - name: Join chunks and add the narration and sound mix
+        run: |
+          which ffmpeg || sudo apt-get install -y ffmpeg
+          ls chunks | sort > names.txt
+          wc -l names.txt
+          sed "s#^#file 'chunks/#; s#\$#'#" names.txt > list.txt
+          ffmpeg -y -loglevel error -f concat -safe 0 -i list.txt -c copy joined.mp4
+          ffmpeg -y -loglevel error -i joined.mp4 -i work/public/audio/midnight-bus-2.wav \
+            -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -movflags +faststart midnight-bus.mp4
+      - name: Check the result
+        run: |
+          set -e
+          V=midnight-bus.mp4
+          {
+            echo "FILE CHECKS"
+            ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=codec_name,width,height,r_frame_rate,nb_read_frames,duration -of default=nw=1 $V
+            ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,duration -of default=nw=1 $V
+            echo "BLACK FRAMES (should be none)"
+            ffmpeg -hide_banner -nostats -i $V -vf blackdetect=d=0.2:pix_th=0.05 -an -f null - 2>&1 | grep blackdetect || echo none
+            echo "FROZEN STRETCHES over 1.5 s (a few are expected on held shots)"
+            ffmpeg -hide_banner -nostats -i $V -vf freezedetect=n=-60dB:d=1.5 -an -f null - 2>&1 | grep -E "freeze_(start|duration)" || echo none
+          } | tee report.txt
+          P() { ffprobe -v error -select_streams v:0 "$@" -of default=nw=1:nk=1 $V; }
+          F=$(P -count_frames -show_entries stream=nb_read_frames)
+          WD=$(P -show_entries stream=width)
+          HT=$(P -show_entries stream=height)
+          R=$(P -show_entries stream=r_frame_rate)
+          W="${WD}x${HT}"
+          echo "frames=$F size=$W rate=$R"
+          test "$F" = "3114"
+          test "$W" = "720x1280"
+          test "$R" = "30/1"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: midnight-bus-mp4
+          path: |
+            midnight-bus.mp4
+            report.txt
+      - name: Publish a download link
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "video-${{ github.run_number }}" midnight-bus.mp4 report.txt --title "Midnight Bus" --notes "Rendered 720x1280, 30 fps, no captions."
